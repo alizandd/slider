@@ -223,9 +223,16 @@
             titleGapBottom: 25,
             baseTitleFont: 13,
             maxTitleFont: 18,
+            // When dragging starts on a slide, release snaps that exact slide to center
+            // Disabled by default to avoid any jank on some devices
+            dragSnapToGrabbed: false,
+            // Middle zone portion (0..1) that allows snap-to-grab on release
+            dragGrabCenterZone: 0.32,
+            // Prevent reindexing during drag to avoid rapid array changes; reindex on release
+            freezeLoopWhileDragging: true,
           };
 
-          const cfg = computed(() => Object.assign({}, defaults, props.config || {}));
+          const cfg = computed(() => ({ ...defaults, ...(props.config || {}) }));
 
           const baseSlides = computed(() => props.images || []);
           const baseTitles = computed(() => props.titles || []);
@@ -280,6 +287,7 @@
           const recentWheel = [];
           let wheelIdleTimer = 0;
           const didDrag = ref(false);
+          const grabbedAbsIndex = ref(null);
 
           const trackOffsetPx = computed(() => trackOffset.value);
 
@@ -389,6 +397,22 @@
             didDrag.value = false;
             recentPointer.length = 0;
             recentPointer.push({ x: ev.clientX, t: performance.now() });
+
+            // Detect which slide (by absolute index) was grabbed, if any
+            grabbedAbsIndex.value = null;
+            const slideEl = ev.target && ev.target.closest ? ev.target.closest('.slide') : null;
+            if (slideEl && trackRef.value) {
+              const children = Array.from(trackRef.value.children || []);
+              const domIdx = children.indexOf(slideEl);
+              if (domIdx >= 0) {
+                const k = visibleOffsets.value[domIdx];
+                const n = baseSlides.value.length;
+                if (typeof k === 'number' && n > 0) {
+                  const absIdx = ((centerIndex.value + k) % n + n) % n;
+                  grabbedAbsIndex.value = absIdx;
+                }
+              }
+            }
           }
 
           function onPointerMove(ev) {
@@ -404,16 +428,25 @@
               const w1 = levelScaleArr.value[1] * slideWidth.value;
               return w0 / 2 + slideGap.value + w1 / 2;
             };
-            let dist = stepDistance();
-            while (trackOffset.value > dist) {
-              trackOffset.value -= dist;
-              centerIndex.value = (centerIndex.value - 1 + baseSlides.value.length) % baseSlides.value.length;
-              dist = stepDistance();
+            const dist = stepDistance();
+            // Freeze reindexing while dragging to avoid rapid image changes
+            if (cfg.value.freezeLoopWhileDragging) {
+              const limit = dist * 0.98;
+              if (trackOffset.value > limit) trackOffset.value = limit;
+              if (trackOffset.value < -limit) trackOffset.value = -limit;
+              return;
             }
-            while (trackOffset.value < -dist) {
-              trackOffset.value += dist;
+            // Default behavior (legacy): reindex while crossing step boundaries
+            let d = dist;
+            while (trackOffset.value > d) {
+              trackOffset.value -= d;
+              centerIndex.value = (centerIndex.value - 1 + baseSlides.value.length) % baseSlides.value.length;
+              d = stepDistance();
+            }
+            while (trackOffset.value < -d) {
+              trackOffset.value += d;
               centerIndex.value = (centerIndex.value + 1) % baseSlides.value.length;
-              dist = stepDistance();
+              d = stepDistance();
             }
           }
 
@@ -435,11 +468,29 @@
             }
             const speed = Math.abs(v);
             const flickThreshold = 0.08;
+
+            // Fast flick -> inertia. Slow drag -> precise snap to grabbed slide if enabled.
             if (speed > flickThreshold) {
+              grabbedAbsIndex.value = null;
               startInertia(v);
-            } else {
-              animateSnapToNearest(snapMs.value);
+              return;
             }
+
+            const snapToGrabbedEnabled = !!cfg.value.dragSnapToGrabbed;
+            const haveGrabbed = Number.isInteger(grabbedAbsIndex.value);
+            const zoneRatio = Math.max(0.1, Math.min(0.9, Number(cfg.value.dragGrabCenterZone) || defaults.dragGrabCenterZone || 0.32));
+            const centerX = containerWidth.value / 2;
+            const zoneHalf = (containerWidth.value * zoneRatio) / 2;
+            const withinCenterZone = Math.abs(ev.clientX - centerX) <= zoneHalf;
+            if (snapToGrabbedEnabled && haveGrabbed && didDrag.value && withinCenterZone) {
+              const targetAbs = grabbedAbsIndex.value;
+              grabbedAbsIndex.value = null;
+              animateBringAbsoluteIndexToCenter(targetAbs);
+              return;
+            }
+
+            grabbedAbsIndex.value = null;
+            animateSnapToNearest(snapMs.value);
           }
 
           function startInertia(initialVelocity) {
@@ -598,45 +649,56 @@
           function onSlideEnter(k) { if (k === 0 && !isDragging.value) isCenterHovered.value = true; }
           function onSlideLeave(k) { if (k === 0) isCenterHovered.value = false; }
 
-          function onSlideClick(k) {
-            if (k === 0 || isDragging.value || didDrag.value) return;
+          // Fast easing animation to bring a relative offset k to the center
+          function animateSnapBySteps(k, duration = Math.max(240, snapMs.value * 0.7)) {
             isCenterHovered.value = false;
-            const runId = ++clickAnimToken.value;
+            const runId = ++inertiaAnimToken.value;
             isAutoAnimating.value = true;
-            const baseDist = (levelScaleArr.value[0] * slideWidth.value) / 2 + slideGap.value + (levelScaleArr.value[1] * slideWidth.value) / 2;
-            const total = -k * baseDist;
-            const stiffness = Number(cfg.value.clickStiffness) || defaults.clickStiffness;
-            const damping = Number(cfg.value.clickDamping) || defaults.clickDamping;
+            isSnapping.value = false;
+            const startTime = performance.now();
+            const startOffset = trackOffset.value;
             const n = baseSlides.value.length;
-            let last = performance.now();
-            let s = 0;
-            let v = 0;
+            const dist = (levelScaleArr.value[0] * slideWidth.value) / 2 + slideGap.value + (levelScaleArr.value[1] * slideWidth.value) / 2;
+            const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+            const sTarget = -k * dist - startOffset;
+            let lastCycles = Math.trunc(startOffset / dist);
             function frame(now) {
-              if (clickAnimToken.value !== runId) return;
-              const dt = Math.min(32, Math.max(1, now - last));
-              last = now;
-              const x = s - total;
-              const a = -stiffness * x - damping * v;
-              v += a * dt;
-              s += v * dt;
-              const step = s - trackOffset.value;
-              trackOffset.value += step;
-              const dist = (levelScaleArr.value[0] * slideWidth.value) / 2 + slideGap.value + (levelScaleArr.value[1] * slideWidth.value) / 2;
-              while (trackOffset.value > dist) {
-                trackOffset.value -= dist;
-                centerIndex.value = (centerIndex.value - 1 + n) % n;
+              if (inertiaAnimToken.value !== runId) return;
+              const t = Math.min(1, (now - startTime) / Math.max(1, duration));
+              const s = sTarget * easeOutCubic(t);
+              const desired = startOffset + s;
+              const desiredNorm = desired / dist;
+              const cycles = Math.trunc(desiredNorm);
+              const deltaCycles = cycles - lastCycles;
+              if (deltaCycles !== 0) {
+                centerIndex.value = (centerIndex.value - (deltaCycles % n) + n) % n;
+                lastCycles = cycles;
               }
-              while (trackOffset.value < -dist) {
-                trackOffset.value += dist;
-                centerIndex.value = (centerIndex.value + 1) % n;
-              }
-              const remaining = Math.abs(total - s);
-              if (remaining > 0.5 || Math.abs(v) > 0.0005) requestAnimationFrame(frame);
-              else if (clickAnimToken.value === runId) {
-                animateSnapToNearest(Math.max(240, snapMs.value * 0.7));
+              const remainder = desiredNorm - cycles;
+              trackOffset.value = remainder * dist;
+              if (t < 1) requestAnimationFrame(frame);
+              else {
+                trackOffset.value = 0;
+                isAutoAnimating.value = false;
+                isSnapping.value = false;
               }
             }
             requestAnimationFrame(frame);
+          }
+
+          function animateBringAbsoluteIndexToCenter(absIndex) {
+            const n = baseSlides.value.length;
+            if (n === 0) return;
+            let diff = absIndex - centerIndex.value;
+            diff = ((diff % n) + n) % n; // normalize to [0, n)
+            if (diff > n / 2) diff -= n; // choose shortest direction
+            if (diff === 0) animateSnapToNearest(Math.max(240, snapMs.value * 0.7));
+            else animateSnapBySteps(diff, Math.max(240, snapMs.value * 0.7));
+          }
+
+          function onSlideClick(k) {
+            if (k === 0 || isDragging.value || didDrag.value) return;
+            animateSnapBySteps(k, Math.max(240, snapMs.value * 0.7));
           }
 
           onMounted(() => {
