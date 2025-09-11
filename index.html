@@ -46,8 +46,12 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        touch-action: pan-y; /* allow horizontal drag without page scroll */
+        touch-action: none; /* fully disable UA gestures during drag (iOS fix) */
         cursor: grab;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+        -webkit-tap-highlight-color: transparent;
       }
       .carousel.dragging { cursor: grabbing; --slide-transition: 0ms; }
       .carousel.auto-animating { --slide-transition: 0ms; }
@@ -179,9 +183,10 @@
             @pointerdown="onPointerDown"
             @pointermove="onPointerMove"
             @pointerup="onPointerUp"
-            @pointercancel="onPointerUp"
+            @pointercancel="onPointerCancel"
             @pointerleave="onPointerUp"
             @wheel.prevent="onWheel"
+            @touchmove.prevent
             :style="cssVars"
           >
             <div class="hint">Drag ↔</div>
@@ -493,6 +498,18 @@
             animateSnapToNearest(snapMs.value);
           }
 
+          // On iOS, sometimes pointercancel fires; ensure we stop gracefully without reindexing
+          function onPointerCancel(ev) {
+            if (!isDragging.value) return;
+            isDragging.value = false;
+            const el = ev.currentTarget;
+            if (el && el.hasPointerCapture && el.hasPointerCapture(ev.pointerId)) {
+              el.releasePointerCapture(ev.pointerId);
+            }
+            grabbedAbsIndex.value = null;
+            animateSnapToNearest(Math.max(260, snapMs.value * 0.8));
+          }
+
           function startInertia(initialVelocity) {
             const runId = ++inertiaAnimToken.value;
             isAutoAnimating.value = true;
@@ -721,6 +738,7 @@
             onPointerDown,
             onPointerMove,
             onPointerUp,
+            onPointerCancel,
             onWheel,
             computeSlideStyle,
             getSrcByOffset,
